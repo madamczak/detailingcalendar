@@ -4,18 +4,6 @@
     { "route": "/api/me/*", "allowedRoles": ["authenticated"] },
     { "route": "/api/appointments", "allowedRoles": ["authenticated"] },
     { "route": "/api/appointments/*", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/appointments", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/appointments/*", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/members", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/members/*", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/bays", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/bays/*", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/services", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/services/*", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/exceptions", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/exceptions/*", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/notes", "allowedRoles": ["authenticated"] },
-    { "route": "/api/facilities/*/notes/*", "allowedRoles": ["authenticated"] },
     { "route": "/my-appointments", "allowedRoles": ["authenticated"] },
     { "route": "/my-vehicles", "allowedRoles": ["authenticated"] },
     { "route": "/profile", "allowedRoles": ["authenticated"] },
@@ -29,3 +17,4 @@
     "apiRuntime": "python:3.11"
   }
 }
+
