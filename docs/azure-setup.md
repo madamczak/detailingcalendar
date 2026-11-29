@@ -2,7 +2,8 @@
 
 Creates: resource group, storage account with the Table Storage tables, and an Azure Static Web App (Free plan) that hosts the frontend and the managed Python API.
 
-Prerequisites: Azure CLI (`az --version`), an Azure subscription, and permission to create resources.
+Prerequisites: Azure CLI (`az --version`), Azure Functions Core Tools, Azurite,
+the SWA CLI, Node.js/npm, an Azure subscription, and permission to create resources.
 
 ## 1. Sign in and choose subscription
 
@@ -106,6 +107,42 @@ az staticwebapp show --name $SWA --resource-group $RG --query defaultHostname --
 az staticwebapp users list --name $SWA --resource-group $RG --output table
 ```
 
+For local development, create the Python environment and run the existing tests:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python -m pip install -r backend\requirements.txt
+Copy-Item backend\local.settings.json.example backend\local.settings.json
+.\.venv\Scripts\python -m pytest backend\tests
+```
+
+Start Azurite, then run the Functions host from the repository root:
+
+```powershell
+func start --script-root backend
+```
+
+In another terminal, install the frontend dependencies and start Vite:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+For SWA authentication emulation, run the SWA CLI against Vite and the local
+Functions host (the app is served at `http://localhost:4280`):
+
+```powershell
+swa start http://localhost:5173 --api-location http://localhost:7071
+```
+
+The deployment workflow in `.github/workflows/deploy.yml` requires the repository
+secret `AZURE_STATIC_WEB_APPS_API_TOKEN`, created with the Static Web App. The
+backend requires `STORAGE_CONNECTION_STRING` when running in Azure Functions.
+Unit tests use an in-memory repository when no Functions host is active; configure
+Azurite locally and the storage connection string in Azure for persistent data.
+
 ## 8. Clean up (deletes everything)
 
 ```powershell
@@ -117,4 +154,3 @@ az group delete --name $RG --yes --no-wait
 - Nightly backups are handled separately (see `DESIGN.md` section 2).
 - Free plan authentication: only the pre-configured providers (GitHub and Microsoft Entra ID). Custom providers such as Google need the Standard plan. See `DESIGN.md` section 10.
 - Verify current Free-plan limits and supported Python versions for managed Functions in the Azure docs before deploying.
-
