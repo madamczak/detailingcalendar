@@ -1,4 +1,5 @@
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -113,3 +114,44 @@ def test_availability_excludes_closed_bay_and_respects_date():
         bay_id="bay-1",
     )
     assert plans == []
+
+
+def test_slot_grid_is_relative_to_local_midnight_for_non_hour_slots():
+    result = plan(
+        "2026-01-05T09:30:00Z",
+        30,
+        slot_minutes=90,
+    )
+    assert result.start_utc.astimezone(ZoneInfo("Europe/Warsaw")).strftime("%H:%M") == "10:30"
+
+    starts = available_starts(
+        day=date(2026, 1, 5),
+        duration_minutes=30,
+        buffer_minutes=0,
+        timezone_name="Europe/Warsaw",
+        working_hours=WEEKDAYS,
+        slot_minutes=90,
+    )
+    assert [
+        item.start_utc.astimezone(ZoneInfo("Europe/Warsaw")).strftime("%H:%M")
+        for item in starts[:2]
+    ] == ["09:00", "10:30"]
+
+
+def test_unaligned_working_hours_reserve_overlapping_grid_slots():
+    hours = {"0": [{"start": "09:15", "end": "12:00"}]}
+    first = plan(
+        "2026-01-05T08:30:00Z",
+        45,
+        working_hours=hours,
+    )
+    second = plan(
+        "2026-01-05T09:00:00Z",
+        30,
+        working_hours=hours,
+    )
+
+    assert [slot.row_key for slot in first.slots] == ["0930", "1000"]
+    assert {slot.row_key for slot in first.slots} & {
+        slot.row_key for slot in second.slots
+    } == {"1000"}

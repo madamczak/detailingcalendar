@@ -53,6 +53,8 @@ class TableRepository:
             if self.connection_string
             else None
         )
+        if self._service is None and os.getenv("FUNCTIONS_WORKER_RUNTIME") == "python":
+            raise RuntimeError("STORAGE_CONNECTION_STRING must be configured for the Functions host")
         self._memory: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
         self._lock = RLock()
         if self._service is None:
@@ -61,9 +63,7 @@ class TableRepository:
     def _table(self, name: str):
         if self._service is None:
             return None
-        client = self._service.get_table_client(name)
-        client.create_table_if_not_exists()
-        return client
+        return self._service.create_table_if_not_exists(name)
 
     def get(self, table: str, partition_key: str, row_key: str) -> dict[str, Any] | None:
         if self._service is None:

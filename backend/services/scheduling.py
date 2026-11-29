@@ -71,10 +71,11 @@ def _as_utc_windows(
     ]
     if any(item.get("kind") == "closed" for item in applicable):
         return []
-    custom = next(
-        (item.get("customHours", {}) for item in applicable if item.get("kind") == "custom_hours"),
-        None,
-    )
+    custom_rules = [
+        item for item in applicable if item.get("kind") == "custom_hours"
+    ]
+    custom_rules.sort(key=lambda item: item.get("bayId") is None)
+    custom = custom_rules[0].get("customHours", {}) if custom_rules else None
     local_hours = _day_hours(custom if custom is not None else hours, day)
     result = []
     for start, end in local_hours:
@@ -91,15 +92,41 @@ def _occupancy_slots(
     size = timedelta(minutes=slot_minutes)
     slots: dict[tuple[str, str], Slot] = {}
     for begin, finish in intervals:
-        cursor = begin
-        while cursor < finish:
-            local = cursor.astimezone(zone)
+        for start, local in _grid_starts(begin - size, finish, zone, slot_minutes):
+            if start + size <= begin or start >= finish:
+                continue
             # The suffix distinguishes the repeated wall-clock hour at a DST fall-back.
             row_key = local.strftime("%H%M") + ("b" if local.fold else "")
-            slot = Slot(local.date().isoformat(), row_key, cursor)
+            slot = Slot(local.date().isoformat(), row_key, start)
             slots[(slot.partition_date, slot.row_key)] = slot
-            cursor += size
     return tuple(sorted(slots.values(), key=lambda item: item.start_utc))
+
+
+def _grid_starts(
+    begin: datetime, finish: datetime, zone: ZoneInfo, slot_minutes: int
+) -> list[tuple[datetime, datetime]]:
+    first_day = begin.astimezone(zone).date()
+    last_day = (finish - timedelta(microseconds=1)).astimezone(zone).date()
+    result: dict[datetime, datetime] = {}
+    day = first_day
+    while day <= last_day:
+        for minute in range(0, 24 * 60, slot_minutes):
+            wall_time = datetime.combine(
+                day, time(hour=minute // 60, minute=minute % 60)
+            )
+            for fold in (0, 1):
+                local = wall_time.replace(tzinfo=zone, fold=fold)
+                round_trip = local.astimezone(UTC).astimezone(zone)
+                if (
+                    round_trip.replace(tzinfo=None) != wall_time
+                    or round_trip.fold != fold
+                ):
+                    continue
+                start = local.astimezone(UTC)
+                if begin <= start < finish:
+                    result[start] = local
+        day += timedelta(days=1)
+    return sorted(result.items())
 
 
 def plan_booking(
@@ -122,7 +149,8 @@ def plan_booking(
     zone = ZoneInfo(timezone_name)
     start = start_utc.astimezone(UTC)
     start_local = start.astimezone(zone)
-    if start_local.minute % slot_minutes or start_local.second or start_local.microsecond:
+    minute_of_day = start_local.hour * 60 + start_local.minute
+    if minute_of_day % slot_minutes or start_local.second or start_local.microsecond:
         raise SchedulingError("invalid_slot")
 
     exceptions = tuple(exceptions)
@@ -193,31 +221,27 @@ def available_starts(
     is_slot_free: Any = None,
 ) -> list[BookingPlan]:
     zone = ZoneInfo(timezone_name)
+    exceptions = tuple(exceptions)
     starts: list[BookingPlan] = []
     for begin, finish in _as_utc_windows(day, working_hours, zone, exceptions, bay_id):
-        cursor = begin
-        while cursor < finish:
-            local = cursor.astimezone(zone)
-            if local.minute % slot_minutes == 0:
-                if min_start_utc and cursor < min_start_utc.astimezone(UTC):
-                    cursor += timedelta(minutes=slot_minutes)
-                    continue
-                if max_start_utc and cursor > max_start_utc.astimezone(UTC):
-                    break
-                try:
-                    plan = plan_booking(
-                        start_utc=cursor,
-                        duration_minutes=duration_minutes,
-                        buffer_minutes=buffer_minutes,
-                        timezone_name=timezone_name,
-                        working_hours=working_hours,
-                        slot_minutes=slot_minutes,
-                        exceptions=exceptions,
-                        bay_id=bay_id,
-                    )
-                except SchedulingError:
-                    plan = None
-                if plan and (is_slot_free is None or is_slot_free(plan.slots)):
-                    starts.append(plan)
-            cursor += timedelta(minutes=slot_minutes)
+        for cursor, _ in _grid_starts(begin, finish, zone, slot_minutes):
+            if min_start_utc and cursor < min_start_utc.astimezone(UTC):
+                continue
+            if max_start_utc and cursor > max_start_utc.astimezone(UTC):
+                continue
+            try:
+                plan = plan_booking(
+                    start_utc=cursor,
+                    duration_minutes=duration_minutes,
+                    buffer_minutes=buffer_minutes,
+                    timezone_name=timezone_name,
+                    working_hours=working_hours,
+                    slot_minutes=slot_minutes,
+                    exceptions=exceptions,
+                    bay_id=bay_id,
+                )
+            except SchedulingError:
+                plan = None
+            if plan and (is_slot_free is None or is_slot_free(plan.slots)):
+                starts.append(plan)
     return starts

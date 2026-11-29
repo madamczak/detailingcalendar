@@ -1,6 +1,30 @@
-from typing import Any, Literal
+from datetime import date, time
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def _validate_working_hours(
+    value: dict[str, list[dict[str, str]]]
+) -> dict[str, list[dict[str, str]]]:
+    days = {"0", "1", "2", "3", "4", "5", "6", "mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+    for day, intervals in value.items():
+        if day not in days:
+            raise ValueError("invalid_weekday")
+        parsed = []
+        for interval in intervals:
+            if set(interval) != {"start", "end"}:
+                raise ValueError("invalid_working_hours")
+            start = time.fromisoformat(interval["start"])
+            end = time.fromisoformat(interval["end"])
+            if start.tzinfo or end.tzinfo or start >= end:
+                raise ValueError("invalid_working_hours")
+            parsed.append((start, end))
+        parsed.sort()
+        if any(current[0] < previous[1] for previous, current in zip(parsed, parsed[1:])):
+            raise ValueError("overlapping_working_hours")
+    return value
 
 
 class APIModel(BaseModel):
@@ -9,7 +33,7 @@ class APIModel(BaseModel):
 
 class UserProfile(APIModel):
     displayName: str = Field(min_length=1, max_length=120)
-    email: str = Field(min_length=3, max_length=254)
+    email: str = Field(default="", max_length=254)
     phone: str = Field(default="", max_length=40)
     language: Literal["pl", "en"] = "en"
 
@@ -35,6 +59,22 @@ class Facility(APIModel):
     cancellationCutoffHours: int = Field(default=24, ge=0, le=720)
     minNoticeHours: int = Field(default=0, ge=0, le=8760)
     maxAdvanceDays: int = Field(default=90, ge=1, le=730)
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("invalid_timezone") from exc
+        return value
+
+    @field_validator("workingHours")
+    @classmethod
+    def valid_working_hours(
+        cls, value: dict[str, list[dict[str, str]]]
+    ) -> dict[str, list[dict[str, str]]]:
+        return _validate_working_hours(value)
 
 
 class Bay(APIModel):
@@ -63,6 +103,24 @@ class ExceptionRule(APIModel):
     customHours: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
     reason: str = Field(default="", max_length=300)
 
+    @field_validator("customHours")
+    @classmethod
+    def valid_custom_hours(
+        cls, value: dict[str, list[dict[str, str]]]
+    ) -> dict[str, list[dict[str, str]]]:
+        return _validate_working_hours(value)
+
+    @model_validator(mode="after")
+    def valid_date_range(self):
+        try:
+            start = date.fromisoformat(self.startDate)
+            end = date.fromisoformat(self.endDate)
+        except ValueError as exc:
+            raise ValueError("invalid_exception_date") from exc
+        if start > end:
+            raise ValueError("invalid_exception_date")
+        return self
+
 
 class BookingRequest(APIModel):
     facilityId: str
@@ -87,9 +145,3 @@ class Note(APIModel):
     appointmentId: str | None = None
     text: str = Field(min_length=1, max_length=5000)
     pinned: bool = False
-
-
-def json_safe(value: Any) -> Any:
-    if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
-    return value

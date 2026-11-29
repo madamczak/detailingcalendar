@@ -45,20 +45,64 @@ def _release_reservation(
             store.delete("Slots", entity["PartitionKey"], entity["RowKey"])
 
 
+def _update_client_status(store: TableRepository, entity: dict[str, Any]) -> None:
+    client_id = entity.get("clientId")
+    if not client_id:
+        return
+    for index in store.list("ClientAppointments", client_id):
+        if index.get("appointmentId") == entity["RowKey"]:
+            index["status"] = entity["status"]
+            store.upsert("ClientAppointments", index)
+
+
 def _expire_stale(store: TableRepository, appointment_id: str) -> bool:
     for entity in store.list("Appointments"):
         if entity["RowKey"] != appointment_id:
             continue
         now = datetime.now(UTC)
-        expired = entity.get("status") == "pending" and entity.get("expiresUtc", "") < _iso(now)
+        expired = (
+            entity.get("status") == "pending"
+            and entity.get("expiresUtc")
+            and entity["expiresUtc"] < _iso(now)
+        )
+        expired_proposal = (
+            entity.get("proposedStartUtc")
+            and entity.get("expiresUtc")
+            and entity["expiresUtc"] < _iso(now)
+        )
         stuck = entity.get("status") == "creating" and entity.get("createdUtc", "") < _iso(
             now - timedelta(minutes=5)
         )
-        if expired or stuck:
-            _release_reservation(store, entity["PartitionKey"], appointment_id)
-            entity["status"] = "expired"
+        if expired_proposal and not expired:
+            _release_reservation(
+                store, entity["PartitionKey"], f"proposal:{appointment_id}"
+            )
+            for key in (
+                "proposedStartUtc",
+                "proposedBayId",
+                "proposedEndUtc",
+                "proposedOccupiedUntilUtc",
+            ):
+                entity[key] = None
+            entity["expiresUtc"] = None
             entity["updatedUtc"] = _iso(now)
             store.upsert("Appointments", entity)
+            return True
+        if expired or stuck:
+            _release_reservation(store, entity["PartitionKey"], appointment_id)
+            _release_reservation(store, entity["PartitionKey"], f"proposal:{appointment_id}")
+            entity["status"] = "expired"
+            for key in (
+                "proposedStartUtc",
+                "proposedBayId",
+                "proposedEndUtc",
+                "proposedOccupiedUntilUtc",
+            ):
+                entity[key] = None
+            entity["expiresUtc"] = None
+            entity["updatedUtc"] = _iso(now)
+            store.upsert("Appointments", entity)
+            _update_client_status(store, entity)
             return True
         return False
     return False
@@ -84,8 +128,7 @@ def _try_reserve(
             except Exception:
                 # Expired reservations are lazily released before retrying the same partition.
                 for existing in store.list("Slots", partition):
-                    if _expire_stale(store, existing.get("appointmentId", "")):
-                        break
+                    _expire_stale(store, existing.get("appointmentId", ""))
                 store.batch_create("Slots", entities)
                 completed.extend(entities)
         return True
@@ -218,9 +261,19 @@ def change_status(
     appointment["status"] = status
     appointment["updatedBy"] = actor_id
     appointment["updatedUtc"] = _iso(datetime.now(UTC))
+    if status != "pending":
+        appointment["expiresUtc"] = None
     if status in {"rejected", "cancelled", "expired"}:
         release_appointment(store, appointment)
         _release_reservation(store, appointment["PartitionKey"], f"proposal:{appointment['RowKey']}")
+        for key in (
+            "proposedStartUtc",
+            "proposedBayId",
+            "proposedEndUtc",
+            "proposedOccupiedUntilUtc",
+        ):
+            appointment[key] = None
+        appointment["expiresUtc"] = None
     store.upsert("Appointments", appointment)
     if appointment.get("clientId"):
         for entity in store.list("ClientAppointments", appointment["clientId"]):

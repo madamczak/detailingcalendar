@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import unquote
+from zoneinfo import ZoneInfo
 
 import azure.functions as func
 from pydantic import ValidationError
@@ -23,11 +25,11 @@ from schemas.models import (
     Vehicle,
 )
 from services.booking import (
+    _expire_stale,
     _slot_entities,
     appointment_for,
     change_status,
     create_appointment,
-    release_appointment,
 )
 from services.scheduling import available_starts, plan_booking
 from storage.repository import repository
@@ -75,17 +77,24 @@ def _principal(req: func.HttpRequest) -> dict[str, Any] | None:
         decoded = json.loads(base64.b64decode(value, validate=True))
     except (ValueError, json.JSONDecodeError):
         return None
+    if not isinstance(decoded, dict) or not isinstance(decoded.get("claims", []), list):
+        return None
     claims = {
         claim.get("typ", "").lower(): claim.get("val")
         for claim in decoded.get("claims", [])
-        if isinstance(claim, dict)
+        if isinstance(claim, dict) and isinstance(claim.get("typ", ""), str)
     }
     user_id = decoded.get("userId") or claims.get("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier")
     if not user_id:
         return None
     return {
         "id": user_id,
-        "name": decoded.get("userDetails") or claims.get("name") or "",
+        "name": (
+            decoded.get("userDetails")
+            or claims.get("name")
+            or claims.get("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name")
+            or ""
+        ),
         "email": claims.get("email") or claims.get("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress") or "",
         "roles": decoded.get("userRoles", []),
     }
@@ -140,14 +149,12 @@ def _appointment_in_facility(
     return repository.get("Appointments", facility_id, appointment_id)
 
 
-def _clean_appointment(appointment: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in appointment.items() if not key.startswith("_")}
-
-
 def _save_resource(
     table: str, model: type, facility_id: str, row_id: str | None, body: dict[str, Any]
 ) -> dict[str, Any]:
     values = _validate(model, body)
+    if values.get("bayId") and not repository.get("Bays", facility_id, values["bayId"]):
+        raise ValueError("invalid_bay")
     identifier = row_id or _new_id()
     entity = _entity(table, facility_id, identifier, values)
     repository.upsert(table, entity)
@@ -177,8 +184,25 @@ def _manage_resource(
         return error
     if method == "POST" and resource_id is None:
         try:
-            return _response(_save_resource(table, model, facility_id, None, _body(req)), 201)
-        except ValidationError as exc:
+            saved = _save_resource(table, model, facility_id, None, _body(req))
+            if resource == "exceptions":
+                facility = _facility(facility_id)
+                affected = []
+                zone = ZoneInfo(facility["timezone"])
+                for appointment in repository.list("Appointments", facility_id):
+                    if appointment.get("status") not in {"pending", "confirmed"}:
+                        continue
+                    start_day = datetime.fromisoformat(appointment["startUtc"]).astimezone(zone).date().isoformat()
+                    end_day = datetime.fromisoformat(appointment["occupiedUntilUtc"]).astimezone(zone).date().isoformat()
+                    if (
+                        start_day <= saved["endDate"]
+                        and end_day >= saved["startDate"]
+                        and (saved.get("bayId") is None or saved.get("bayId") == appointment.get("bayId"))
+                    ):
+                        affected.append(appointment)
+                return _response({**saved, "affectedAppointments": affected}, 201)
+            return _response(saved, 201)
+        except ValidationError:
             return _error("validation_error", 400)
     if resource_id and method == "PUT":
         if not repository.get(table, facility_id, resource_id):
@@ -188,6 +212,11 @@ def _manage_resource(
         except ValidationError:
             return _error("validation_error", 400)
     if resource_id and method == "DELETE":
+        if table == "Bays" and any(
+            item.get("bayId") == resource_id
+            for item in repository.list("Appointments", facility_id)
+        ):
+            return _error("bay_has_appointments", 409)
         repository.delete(table, facility_id, resource_id)
         return _response({"ok": True})
     return _error("method_not_allowed", 405)
@@ -237,6 +266,16 @@ def _availability(facility_id: str, query: dict[str, str]) -> func.HttpResponse:
     for bay in repository.list("Bays", facility_id):
         if not bay.get("active", True):
             continue
+        def slot_set_is_free(slots):
+            for slot in slots:
+                partition = f"{facility_id}_{bay['RowKey']}_{slot.partition_date}"
+                occupied = repository.get("Slots", partition, slot.row_key)
+                if occupied and _expire_stale(repository, occupied.get("appointmentId", "")):
+                    occupied = repository.get("Slots", partition, slot.row_key)
+                if occupied:
+                    return False
+            return True
+
         plans = available_starts(
             day=selected_day,
             duration_minutes=variant["durationMinutes"],
@@ -248,15 +287,7 @@ def _availability(facility_id: str, query: dict[str, str]) -> func.HttpResponse:
             bay_id=bay["RowKey"],
             min_start_utc=earliest,
             max_start_utc=latest,
-            is_slot_free=lambda slots: all(
-                repository.get(
-                    "Slots",
-                    f"{facility_id}_{bay['RowKey']}_{slot.partition_date}",
-                    slot.row_key,
-                )
-                is None
-                for slot in slots
-            ),
+            is_slot_free=slot_set_is_free,
         )
         for plan in plans:
             key = plan.start_utc.isoformat()
@@ -374,6 +405,7 @@ def _appointment_action(
             _release_proposal(appointment)
             for key in ("proposedStartUtc", "proposedBayId", "proposedEndUtc", "proposedOccupiedUntilUtc"):
                 appointment[key] = None
+            appointment["expiresUtc"] = None
             repository.upsert("Appointments", appointment)
             return _response(appointment)
         if status != "pending":
@@ -401,6 +433,12 @@ def _appointment_action(
 def _reschedule(
     principal: dict[str, Any], appointment: dict[str, Any], req: func.HttpRequest, staff: bool
 ) -> func.HttpResponse:
+    if appointment.get("status") not in {"pending", "confirmed"}:
+        return _error("invalid_status", 409)
+    if not staff and appointment.get("status") != "confirmed":
+        return _error("invalid_status", 409)
+    if appointment.get("proposedStartUtc"):
+        return _error("reschedule_pending", 409)
     if not staff:
         facility = _facility(appointment["PartitionKey"])
         start = datetime.fromisoformat(appointment["startUtc"])
@@ -408,8 +446,19 @@ def _reschedule(
             return _error("too_late_to_cancel", 409)
     try:
         body = _body(req)
+        if set(body) - {"startUtc", "bayId"} or not isinstance(body.get("startUtc"), str):
+            return _error("validation_error", 400)
+        if body.get("bayId") is not None and not isinstance(body["bayId"], str):
+            return _error("validation_error", 400)
         start = datetime.fromisoformat(body["startUtc"].replace("Z", "+00:00"))
         facility = _facility(appointment["PartitionKey"])
+        now = datetime.now(UTC)
+        if start.astimezone(UTC) <= now:
+            return _error("in_the_past", 400)
+        if start.astimezone(UTC) < now + timedelta(hours=facility.get("minNoticeHours", 0)):
+            return _error("min_notice", 400)
+        if start.astimezone(UTC) > now + timedelta(days=facility.get("maxAdvanceDays", 90)):
+            return _error("max_advance", 400)
         bay = repository.get("Bays", facility["RowKey"], body.get("bayId") or appointment["bayId"])
         if not bay or not bay.get("active", True):
             return _error("no_active_bay", 400)
@@ -466,9 +515,13 @@ def _reschedule(
                     "proposedBayId": bay["RowKey"],
                     "proposedEndUtc": plan.end_utc.isoformat(),
                     "proposedOccupiedUntilUtc": plan.occupied_until_utc.isoformat(),
+                    "expiresUtc": (
+                        now + timedelta(hours=facility.get("approvalTimeoutHours", 24))
+                    ).isoformat(),
                 }
             )
         else:
+            original_expiry = appointment.get("expiresUtc")
             for item in old_entities:
                 if (item["PartitionKey"], item["RowKey"]) not in target_keys:
                     repository.delete("Slots", item["PartitionKey"], item["RowKey"])
@@ -485,11 +538,14 @@ def _reschedule(
                     "proposedBayId": None,
                     "proposedEndUtc": None,
                     "proposedOccupiedUntilUtc": None,
+                    "expiresUtc": original_expiry if appointment.get("status") == "pending" else None,
                 }
             )
         appointment["updatedBy"] = principal["id"]
         appointment["updatedUtc"] = datetime.now(UTC).isoformat()
         repository.upsert("Appointments", appointment)
+        if appointment.get("clientId") and not approval:
+            _update_client_appointment_index(appointment)
         return _response(appointment)
     except (KeyError, ValueError, TypeError) as exc:
         code = getattr(exc, "code", "validation_error")
@@ -504,6 +560,64 @@ def _release_proposal(appointment: dict[str, Any]) -> None:
             and item.get("PartitionKey", "").startswith(f"{appointment['PartitionKey']}_")
         ):
             repository.delete("Slots", item["PartitionKey"], item["RowKey"])
+
+
+def _update_client_appointment_index(appointment: dict[str, Any]) -> None:
+    client_id = appointment.get("clientId")
+    if not client_id:
+        return
+    for item in repository.list("ClientAppointments", client_id):
+        if item.get("appointmentId") == appointment["RowKey"]:
+            repository.delete("ClientAppointments", client_id, item["RowKey"])
+    row_key = (
+        datetime.fromisoformat(appointment["startUtc"])
+        .astimezone(UTC)
+        .strftime("%Y%m%dT%H%M%S")
+        + f"Z_{appointment['RowKey']}"
+    )
+    repository.upsert(
+        "ClientAppointments",
+        {
+            "PartitionKey": client_id,
+            "RowKey": row_key,
+            "facilityId": appointment["PartitionKey"],
+            "appointmentId": appointment["RowKey"],
+            "status": appointment["status"],
+        },
+    )
+
+
+def _replace_appointment_slots(
+    appointment: dict[str, Any], bay_id: str, plan
+) -> bool:
+    facility_id = appointment["PartitionKey"]
+    appointment_id = appointment["RowKey"]
+    existing = [
+        item
+        for item in repository.list("Slots")
+        if item.get("appointmentId") == appointment_id
+        and item.get("reservationId", appointment_id) == appointment_id
+    ]
+    current_keys = {(item["PartitionKey"], item["RowKey"]) for item in existing}
+    target = _slot_entities(facility_id, bay_id, plan, appointment_id, appointment_id)
+    target_keys = {(item["PartitionKey"], item["RowKey"]) for item in target}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in target:
+        if (item["PartitionKey"], item["RowKey"]) not in current_keys:
+            grouped.setdefault(item["PartitionKey"], []).append(item)
+    completed = []
+    try:
+        for partition, entities in sorted(grouped.items()):
+            repository.batch_create("Slots", entities)
+            completed.extend(entities)
+    except Exception:
+        for item in completed:
+            repository.delete("Slots", item["PartitionKey"], item["RowKey"])
+        return False
+    for item in existing:
+        if (item["PartitionKey"], item["RowKey"]) not in target_keys:
+            repository.delete("Slots", item["PartitionKey"], item["RowKey"])
+    return True
 
 
 def _approve_reschedule(
@@ -528,11 +642,16 @@ def _approve_reschedule(
             appointment["RowKey"], appointment["RowKey"],
         )
     }
-    for item in repository.list("Slots"):
-        if not item.get("PartitionKey", "").startswith(f"{facility['RowKey']}_"):
-            continue
-        if item.get("appointmentId") != appointment["RowKey"]:
-            continue
+    held = [
+        item
+        for item in repository.list("Slots")
+        if item.get("PartitionKey", "").startswith(f"{facility['RowKey']}_")
+        and item.get("appointmentId") == appointment["RowKey"]
+    ]
+    held_keys = {(item["PartitionKey"], item["RowKey"]) for item in held}
+    if not expected.issubset(held_keys):
+        return _error("slot_taken", 409)
+    for item in held:
         key = (item["PartitionKey"], item["RowKey"])
         if key in expected:
             item["reservationId"] = appointment["RowKey"]
@@ -552,11 +671,13 @@ def _approve_reschedule(
             "proposedBayId": None,
             "proposedEndUtc": None,
             "proposedOccupiedUntilUtc": None,
+            "expiresUtc": None,
             "updatedBy": principal["id"],
             "updatedUtc": datetime.now(UTC).isoformat(),
         }
     )
     repository.upsert("Appointments", appointment)
+    _update_client_appointment_index(appointment)
     return _response(appointment)
 
 
@@ -571,13 +692,27 @@ def handle_request(req: func.HttpRequest) -> func.HttpResponse:
                 return _error("unauthorized", 401)
             if method == "GET":
                 profile = repository.get("Users", "user", principal["id"])
+                if not profile:
+                    email = principal.get("email", "")
+                    profile = _entity(
+                        "Users",
+                        "user",
+                        principal["id"],
+                        {
+                            "displayName": principal.get("name") or email.partition("@")[0],
+                            "email": email,
+                            "phone": "",
+                            "language": "en",
+                        },
+                    )
+                    repository.upsert("Users", profile)
                 memberships = [
                     item
                     for item in repository.list("FacilityMembers")
                     if item["RowKey"] == principal["id"]
                     or item.get("email", "").lower() == principal.get("email", "").lower()
                 ]
-                return _response({"profile": profile, "memberships": memberships})
+                return _response({"user": principal, "profile": profile, "memberships": memberships})
             if method == "PUT":
                 values = _validate(UserProfile, _body(req))
                 entity = _entity("Users", "user", principal["id"], values)
@@ -711,7 +846,7 @@ def handle_request(req: func.HttpRequest) -> func.HttpResponse:
                     if method == "POST" and len(parts) == 3:
                         body = _body(req)
                         email = str(body.get("email", "")).strip().lower()
-                        if "@" not in email:
+                        if not re.fullmatch(r"[^@\s/\\#?]+@[^@\s/\\#?]+\.[^@\s/\\#?]+", email):
                             return _error("validation_error", 400)
                         member = _entity(
                             "FacilityMembers", facility_id, f"pending:{email}",
@@ -720,6 +855,9 @@ def handle_request(req: func.HttpRequest) -> func.HttpResponse:
                         repository.upsert("FacilityMembers", member)
                         return _response(member, 201)
                     if method == "DELETE" and len(parts) == 4:
+                        member = repository.get("FacilityMembers", facility_id, parts[3])
+                        if member and member.get("role") == "owner":
+                            return _error("cannot_remove_owner", 409)
                         repository.delete("FacilityMembers", facility_id, parts[3])
                         return _response({"ok": True})
                 if resource == "appointments":
@@ -733,12 +871,30 @@ def handle_request(req: func.HttpRequest) -> func.HttpResponse:
                     if method == "GET" and len(parts) == 3:
                         lower, upper = req.params.get("from", ""), req.params.get("to", "")
                         bay_id = req.params.get("bayId")
-                        appointments = repository.list("Appointments", facility_id)
+                        lower_dt = (
+                            datetime.fromisoformat(lower.replace("Z", "+00:00")).astimezone(UTC)
+                            if lower else None
+                        )
+                        upper_dt = (
+                            datetime.fromisoformat(upper.replace("Z", "+00:00")).astimezone(UTC)
+                            if upper else None
+                        )
+                        appointments = []
+                        for item in repository.list("Appointments", facility_id):
+                            occupied_until = datetime.fromisoformat(item["occupiedUntilUtc"])
+                            start_at = datetime.fromisoformat(item["startUtc"])
+                            if (
+                                (lower_dt is None or occupied_until >= lower_dt)
+                                and (upper_dt is None or start_at <= upper_dt)
+                                and (not bay_id or item["bayId"] == bay_id)
+                            ):
+                                _expire_stale(repository, item["RowKey"])
+                                appointments.append(
+                                    repository.get("Appointments", facility_id, item["RowKey"])
+                                )
                         return _response([
                             item for item in appointments
-                            if (not lower or item["occupiedUntilUtc"] >= lower)
-                            and (not upper or item["startUtc"] <= upper)
-                            and (not bay_id or item["bayId"] == bay_id)
+                            if item
                         ])
             return _error("not_found", 404)
 
@@ -765,9 +921,58 @@ def handle_request(req: func.HttpRequest) -> func.HttpResponse:
             if error:
                 return error
             body = _body(req)
+            if set(body) - {"assignedStaffId", "clientComment", "durationMinutes"}:
+                return _error("validation_error", 400)
             for field in ("assignedStaffId", "clientComment"):
                 if field in body:
                     appointment[field] = body[field]
+            if not isinstance(appointment.get("clientComment"), str):
+                return _error("validation_error", 400)
+            if len(appointment["clientComment"]) > 2000:
+                return _error("validation_error", 400)
+            assigned_staff_id = appointment.get("assignedStaffId")
+            if assigned_staff_id is not None and (
+                not isinstance(assigned_staff_id, str)
+                or not repository.get(
+                    "FacilityMembers", appointment["PartitionKey"], assigned_staff_id
+                )
+            ):
+                return _error("invalid_staff", 400)
+            if "durationMinutes" in body:
+                duration = body["durationMinutes"]
+                if (
+                    not isinstance(duration, int)
+                    or isinstance(duration, bool)
+                    or duration < appointment["durationMinutes"]
+                    or duration > 10080
+                    or appointment.get("proposedStartUtc")
+                    or appointment.get("status") not in {"pending", "confirmed"}
+                ):
+                    return _error("validation_error", 400)
+                facility = _facility(appointment["PartitionKey"])
+                bay = repository.get("Bays", appointment["PartitionKey"], appointment["bayId"])
+                try:
+                    plan = plan_booking(
+                        start_utc=datetime.fromisoformat(appointment["startUtc"]),
+                        duration_minutes=duration,
+                        buffer_minutes=facility.get("bufferMinutes", 0),
+                        timezone_name=facility["timezone"],
+                        working_hours=facility.get("workingHours", {}),
+                        slot_minutes=facility.get("slotMinutes", 30),
+                        exceptions=repository.list("Exceptions", appointment["PartitionKey"]),
+                        bay_id=bay["RowKey"],
+                    )
+                except ValueError as exc:
+                    return _error(getattr(exc, "code", "outside_hours"), 409)
+                if not _replace_appointment_slots(appointment, bay["RowKey"], plan):
+                    return _error("slot_taken", 409)
+                appointment.update(
+                    {
+                        "durationMinutes": duration,
+                        "endUtc": plan.end_utc.isoformat(),
+                        "occupiedUntilUtc": plan.occupied_until_utc.isoformat(),
+                    }
+                )
             appointment["updatedBy"] = principal["id"]
             appointment["updatedUtc"] = datetime.now(UTC).isoformat()
             repository.upsert("Appointments", appointment)
