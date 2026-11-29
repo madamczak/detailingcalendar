@@ -187,7 +187,7 @@ Decided:
 Still open:
 - Can one user own/staff several facilities? (The design supports it via `FacilityMembers`.)
 - Currency assumed PLN and single country (Poland); confirm.
-- Which login providers to enable (Microsoft, Google, GitHub)? SWA Free has no e-mail/password login.
+- Which login providers? SWA Free only has the pre-configured GitHub and Microsoft Entra ID providers (no Google, no e-mail/password; custom providers need the Standard plan). Is that acceptable for v1 clients?
 - Should a client choose the bay? (Assumed no: automatic, staff can choose.)
 - Should staff be limited to certain bays or have separate permissions from the owner? (Assumed no: all staff can do everything except edit settings.)
 - Are GDPR basics (privacy policy page, account deletion) in v1? (Recommended.)
